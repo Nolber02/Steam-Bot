@@ -1,0 +1,99 @@
+name: Steam Bot
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: steam-bot-runner
+  cancel-in-progress: true
+
+jobs:
+  run-bot:
+    name: Run Telegram Steam Bot
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      API_ID: ${{ secrets.API_ID }}
+      API_HASH: ${{ secrets.API_HASH }}
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
+      STEAM_SESSION_IN_MEMORY: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: STEAM/requirements.txt
+
+      - name: Detect architecture
+        id: architecture
+        run: |
+          ARCH=$(uname -m)
+          echo "ARCH=$ARCH" >> "$GITHUB_ENV"
+          echo "architecture=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "Architecture detected: $ARCH"
+
+      - name: Restore steam_data.db
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            STEAM/steam_data.db
+            STEAM/steam_data.db-wal
+            STEAM/steam_data.db-shm
+          key: steam-db
+          restore-keys: |
+            steam-db-
+
+      - name: Cache Steam binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            STEAM/depotdownloader
+            STEAM/7zip_bin
+          key: steam-binaries-${{ runner.os }}-${{ steps.architecture.outputs.architecture }}-${{ hashFiles('STEAM/steam_engine.py') }}
+          restore-keys: |
+            steam-binaries-${{ runner.os }}-${{ steps.architecture.outputs.architecture }}-
+            steam-binaries-${{ runner.os }}-
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl tar unzip
+
+      - name: Install Python dependencies
+        working-directory: STEAM
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify project files
+        working-directory: STEAM
+        run: |
+          test -f steam_bot.py
+          test -f steam_engine.py
+          test -f steam_config.ini
+
+      - name: Run bot
+        working-directory: STEAM
+        run: python -u steam_bot.py
+
+      - name: Save steam_data.db
+        if: always() && hashFiles('STEAM/steam_data.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            STEAM/steam_data.db
+            STEAM/steam_data.db-wal
+            STEAM/steam_data.db-shm
+          key: steam-db-${{ github.run_id }}-${{ github.run_attempt }}

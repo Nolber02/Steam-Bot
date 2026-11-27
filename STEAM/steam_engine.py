@@ -1216,7 +1216,7 @@ async def procesar_juego(
     libre = obtener_espacio_libre_gb()
 
     if libre < (
-        MAX_GAME_SIZE_GB * 2
+        MAX_GAME_SIZE_GB
         + ESPACIO_MINIMO_GB
     ):
         return (
@@ -1337,7 +1337,7 @@ async def procesar_mod(
     libre = obtener_espacio_libre_gb()
 
     if libre < (
-        MAX_GAME_SIZE_GB * 2
+        MAX_GAME_SIZE_GB
         + ESPACIO_MINIMO_GB
     ):
         return (

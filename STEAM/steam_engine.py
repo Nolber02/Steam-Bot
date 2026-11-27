@@ -92,6 +92,51 @@ def _tamano_carpeta(path: Path) -> int:
     )
 
 
+def _limpiar_salida_proceso(texto: str) -> str:
+    """Limpia secuencias ANSI y caracteres de control de la salida."""
+    texto = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", texto)
+    return "".join(
+        caracter
+        for caracter in texto
+        if caracter in "\t\r\n" or ord(caracter) >= 32
+    ).strip()
+
+
+def _extraer_porcentaje(texto: str) -> Optional[float]:
+    """Extrae un porcentaje reportado literalmente por el proceso."""
+    coincidencias = re.findall(
+        r"(?<![\d.])(\d{1,3}(?:[.,]\d+)?)\s*%",
+        texto,
+    )
+    if not coincidencias:
+        return None
+
+    try:
+        porcentaje = float(coincidencias[-1].replace(",", "."))
+        return max(0.0, min(100.0, porcentaje))
+    except ValueError:
+        return None
+
+
+def _estado_depot(linea: str) -> str:
+    texto = linea.lower()
+
+    if any(palabra in texto for palabra in ("login", "logging in", "authenticat")):
+        return "Conectando y autenticando con Steam..."
+    if any(palabra in texto for palabra in ("steam guard", "two-factor", "auth code")):
+        return "Esperando verificación de Steam Guard..."
+    if any(palabra in texto for palabra in ("manifest", "depot")):
+        return "Consultando manifest y depots..."
+    if any(palabra in texto for palabra in ("download", "downloading")):
+        return "Descargando archivos con DepotDownloader..."
+    if any(palabra in texto for palabra in ("verify", "validat", "checksum")):
+        return "Verificando archivos descargados..."
+    if any(palabra in texto for palabra in ("error", "failed", "exception")):
+        return "DepotDownloader reportó un error..."
+
+    return "DepotDownloader está trabajando..."
+
+
 def _detectar_sistema() -> tuple[str, str]:
     sistema = platform.system().lower()
     maquina = (
@@ -758,10 +803,14 @@ async def ejecutar_depotdownloader(
 
         last_update = time.time()
         last_data_time = time.time()
+        last_size_check = time.time()
+        last_bytes_descargados = 0
 
         TIMEOUT_INACTIVIDAD = 60
         ultimo_detalle = "Iniciando conexión..."
+        estado_actual = "Iniciando DepotDownloader..."
         porcentaje_actual = 0.0
+        porcentaje_real_detectado = False
 
         while True:
             if cancel_event and cancel_event.is_set():
@@ -789,27 +838,22 @@ async def ejecutar_depotdownloader(
                 buffer += texto
                 last_data_time = time.time()
 
-                lineas_procesar = (
-                    buffer.replace("\r", "\n").split("\n")
-                )
+                # DepotDownloader puede actualizar la misma línea con \r.
+                lineas_procesar = re.split(r"[\r\n]+", buffer)
                 buffer = lineas_procesar.pop()
 
                 for line_strip in lineas_procesar:
-                    line_strip = line_strip.strip()
+                    line_strip = _limpiar_salida_proceso(line_strip)
                     if not line_strip:
                         continue
 
-                    ultimo_detalle = line_strip[:60]
+                    ultimo_detalle = line_strip[:180]
+                    estado_actual = _estado_depot(line_strip)
 
-                    match_pct = re.search(
-                        r"\((\d+(?:\.\d+)?)%\)",
-                        line_strip,
-                    )
-
-                    if match_pct:
-                        porcentaje_actual = float(
-                            match_pct.group(1)
-                        )
+                    porcentaje = _extraer_porcentaje(line_strip)
+                    if porcentaje is not None:
+                        porcentaje_actual = porcentaje
+                        porcentaje_real_detectado = True
 
                     lower_line = line_strip.lower()
 
@@ -840,44 +884,43 @@ async def ejecutar_depotdownloader(
                     and time.time() - last_update > 3
                 ):
                     last_update = time.time()
+                    ahora = time.time()
 
-                    bytes_descargados = (
-                        await asyncio.to_thread(
+                    if ahora - last_size_check >= 1:
+                        bytes_descargados = await asyncio.to_thread(
                             _tamano_carpeta,
                             job_dir,
                         )
-                    )
+                        intervalo = max(ahora - last_size_check, 0.1)
+                        velocidad = max(
+                            0,
+                            bytes_descargados - last_bytes_descargados,
+                        ) / intervalo
 
-                    if porcentaje_actual > 0:
-                        pct = porcentaje_actual
-                        bytes_totales_estimados = (
-                            bytes_descargados
-                            / (pct / 100.0)
-                        )
-
-                        texto_tamano = (
-                            f"📦 {_fmt_size(bytes_descargados)} "
-                            f"/ ~{_fmt_size(bytes_totales_estimados)}"
-                        )
-
+                        last_bytes_descargados = bytes_descargados
+                        last_size_check = ahora
                     else:
-                        pct = min(
-                            95.0,
-                            len(salida) / 5000.0,
+                        bytes_descargados = last_bytes_descargados
+                        velocidad = 0
+
+                    if porcentaje_real_detectado:
+                        texto_progreso = (
+                            f"📊 Progreso reportado por DepotDownloader: "
+                            f"{porcentaje_actual:.1f}%"
                         )
-                        texto_tamano = (
-                            "📦 "
-                            f"{_fmt_size(bytes_descargados)} "
-                            "descargados"
+                    else:
+                        texto_progreso = (
+                            "📊 DepotDownloader todavía no ha reportado "
+                            "un porcentaje."
                         )
 
                     await progress(
-                        pct,
-                        "Descargando con DepotDownloader...",
-                        (
-                            f"{texto_tamano} "
-                            f"| {ultimo_detalle}"
-                        ),
+                        porcentaje_actual,
+                        estado_actual,
+                        f"{texto_progreso}\n"
+                        f"📦 Descargado: {_fmt_size(bytes_descargados)}\n"
+                        f"🚀 Velocidad aproximada: {_fmt_size(velocidad)}/s\n"
+                        f"📝 {ultimo_detalle}",
                     )
 
             except asyncio.TimeoutError:
@@ -916,16 +959,43 @@ async def ejecutar_depotdownloader(
                         - (time.time() - last_data_time)
                     )
 
+                    bytes_descargados = await asyncio.to_thread(
+                        _tamano_carpeta,
+                        job_dir,
+                    )
+
+                    if porcentaje_real_detectado:
+                        texto_progreso = (
+                            f"Progreso reportado por DepotDownloader: "
+                            f"{porcentaje_actual:.1f}%"
+                        )
+                    else:
+                        texto_progreso = (
+                            "Esperando nueva salida de DepotDownloader; "
+                            "porcentaje no disponible."
+                        )
+
                     await progress(
                         porcentaje_actual,
-                        "Descargando con DepotDownloader...",
-                        (
-                            f"{ultimo_detalle} "
-                            f"(esperando {restante}s)"
-                        ),
+                        estado_actual,
+                        f"{texto_progreso}\n"
+                        f"📦 Descargado: {_fmt_size(bytes_descargados)}\n"
+                        f"📝 {ultimo_detalle}\n"
+                        f"⏳ Sin salida nueva; quedan {restante}s antes "
+                        f"del timeout.",
                     )
 
                 await asyncio.sleep(0.1)
+
+        # Procesa el último fragmento, que puede no terminar en salto de línea.
+        buffer = _limpiar_salida_proceso(buffer)
+        if buffer:
+            ultimo_detalle = buffer[:180]
+            estado_actual = _estado_depot(buffer)
+            porcentaje = _extraer_porcentaje(buffer)
+            if porcentaje is not None:
+                porcentaje_actual = porcentaje
+                porcentaje_real_detectado = True
 
         await process.wait()
 
@@ -969,6 +1039,13 @@ async def ejecutar_depotdownloader(
                 "sin devolver mensaje.",
             )
 
+        if progress:
+            await progress(
+                100.0,
+                "Descarga completada.",
+                "✅ DepotDownloader terminó correctamente.",
+            )
+
         return True, salida
 
     except Exception as e:
@@ -994,6 +1071,7 @@ async def comprimir_en_partes(
         "a",
         "-tzip",
         "-mx=1",
+        "-bsp1",
         f"-v{ZIP_PART_MB}m",
         str(salida_base) + ".zip",
         str(origen) + "/*",
@@ -1005,33 +1083,94 @@ async def comprimir_en_partes(
         stderr=asyncio.subprocess.STDOUT,
     )
 
-    lines = 0
+    buffer = ""
+    ultimo_detalle = "Iniciando compresión con 7-Zip..."
+    porcentaje_actual = 0.0
+    porcentaje_real_detectado = False
+    last_update = 0.0
+    inicio_compresion = time.time()
 
-    if progress:
-        async for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.kill()
-                await proc.wait()
-                raise RuntimeError(
-                    "🛑 Compresión cancelada "
-                    "por el usuario."
+    while True:
+        if cancel_event and cancel_event.is_set():
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError(
+                "🛑 Compresión cancelada "
+                "por el usuario."
+            )
+
+        try:
+            chunk = await asyncio.wait_for(
+                proc.stdout.read(4096),
+                timeout=0.5,
+            )
+        except asyncio.TimeoutError:
+            if proc.returncode is not None:
+                break
+            continue
+
+        if not chunk:
+            break
+
+        buffer += chunk.decode(errors="ignore")
+
+        # El progreso de consola de 7-Zip suele actualizarse con \r.
+        lineas_procesar = re.split(r"[\r\n]+", buffer)
+        buffer = lineas_procesar.pop()
+
+        for linea in lineas_procesar:
+            linea = _limpiar_salida_proceso(linea)
+            if not linea:
+                continue
+
+            ultimo_detalle = linea[:180]
+            porcentaje = _extraer_porcentaje(linea)
+
+            if porcentaje is not None:
+                porcentaje_actual = porcentaje
+                porcentaje_real_detectado = True
+
+        if progress and time.time() - last_update >= 2.5:
+            last_update = time.time()
+            bytes_origen = await asyncio.to_thread(
+                _tamano_carpeta,
+                origen,
+            )
+            tiempo_transcurrido = max(
+                time.time() - inicio_compresion,
+                0.1,
+            )
+            velocidad = bytes_origen / tiempo_transcurrido
+
+            if porcentaje_real_detectado:
+                texto_progreso = (
+                    f"📊 Progreso reportado por 7-Zip: "
+                    f"{porcentaje_actual:.1f}%"
+                )
+            else:
+                texto_progreso = (
+                    "7-Zip está trabajando; todavía no ha reportado "
+                    "un porcentaje."
                 )
 
-            lines += 1
+            await progress(
+                porcentaje_actual,
+                "Comprimiendo con 7-Zip...",
+                f"{texto_progreso}\n"
+                f"📦 Tamaño de los archivos de origen: "
+                f"{_fmt_size(bytes_origen)}\n"
+                f"🚀 Ritmo medio aproximado: {_fmt_size(velocidad)}/s\n"
+                f"🧩 Tamaño por parte: {ZIP_PART_MB} MB\n"
+                f"📝 {ultimo_detalle}",
+            )
 
-            if lines % 20 == 0:
-                pct = min(95.0, lines * 0.5)
-                texto = line.decode(
-                    errors="ignore"
-                ).strip()[:50]
-
-                await progress(
-                    pct,
-                    "Comprimiendo con 7-Zip...",
-                    f"Procesando: {texto}",
-                )
-    else:
-        await proc.communicate()
+    buffer = _limpiar_salida_proceso(buffer)
+    if buffer:
+        ultimo_detalle = buffer[:180]
+        porcentaje = _extraer_porcentaje(buffer)
+        if porcentaje is not None:
+            porcentaje_actual = porcentaje
+            porcentaje_real_detectado = True
 
     await proc.wait()
 
@@ -1039,6 +1178,14 @@ async def comprimir_en_partes(
         raise RuntimeError(
             f"7-Zip falló con código "
             f"{proc.returncode}"
+        )
+
+    if progress:
+        await progress(
+            100.0,
+            "Compresión completada.",
+            f"✅ 7-Zip terminó correctamente.\n"
+            f"📝 {ultimo_detalle}",
         )
 
     zips = sorted(
@@ -1118,7 +1265,11 @@ async def _intentar_con_cuentas(
             tc=texto_cuenta,
         ):
             if progress:
-                await progress(pct, tc, detalle)
+                await progress(
+                    pct,
+                    f"{tc} | {estado_original}",
+                    detalle,
+                )
 
         try:
             exito, salida = await ejecutar_fn(

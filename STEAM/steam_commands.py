@@ -230,7 +230,7 @@ async def _enviar_zips_con_progreso(message: Message, zips: list, titulo: str):
         try:
             await message.reply_document(
                 document=zip_path,
-                caption=f"📦 **{titulo}** — Parte {i}/{total}",
+                caption=f"",
                 progress=upload_progress,
             )
             try:

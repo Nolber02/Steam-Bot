@@ -26,7 +26,7 @@ from steam_engine import (
     _obtener_info_mod, _obtener_detalles_varios_mods
 )
 from steam_search import (
-    buscar_juegos_steam, obtener_detalles_juego_cached, 
+    buscar_juegos_steam, obtener_detalles_juego_cached,
     buscar_mods_workshop, resolver_appid, obtener_dlcs_juego
 )
 
@@ -34,13 +34,17 @@ _pending_2fa_future = None
 _last_progress_edit_time = 0
 _last_progress_percent = -1
 _last_progress_text = ""
-_active_downloads = {} 
+_active_downloads = {}
 
 
 def _tamaño_temp_gb() -> float:
     if not TEMP_DIR.exists():
         return 0.0
-    return sum(f.stat().st_size for f in TEMP_DIR.rglob('*') if f.is_file()) / (1024 ** 3)
+    return sum(
+        f.stat().st_size
+        for f in TEMP_DIR.rglob("*")
+        if f.is_file()
+    ) / (1024 ** 3)
 
 
 def _borrar_zip(path: str):
@@ -66,47 +70,107 @@ def _format_size(bytes_size):
 
 
 def _formatear_error_cuentas(msg: str) -> str:
-    palabras_clave = ["Contraseña incorrecta", "Steam Guard", "licencia", "Tiempo de espera", "Todas las cuentas fallaron", "Error de cuenta", "Error de Steam", "Error:"]
-    if any(p in msg for p in palabras_clave):
+    if "contraseña incorrecta" in msg.lower():
+        cuentas_con_error = re.findall(
+            r"• `([^`]+)`:[^\n]*contraseña incorrecta",
+            msg,
+            re.IGNORECASE,
+        )
+
+        if cuentas_con_error:
+            comandos = "\n".join(
+                f"`/delcuenta {nombre}`"
+                for nombre in dict.fromkeys(cuentas_con_error)
+            )
+            return (
+                msg
+                + "\n\n🔑 Contraseña incorrecta. "
+                "Puedes eliminar la cuenta del pool con:\n"
+                + comandos
+            )
+
+        return (
+            msg
+            + "\n\n🔑 Contraseña incorrecta. "
+            "Usa `/delcuenta <nombre de cuenta>` "
+            "para eliminarla del pool."
+        )
+
+    palabras_clave = [
+        "Steam Guard",
+        "licencia",
+        "acceso disponible",
+        "Tiempo de espera",
+        "Todas las cuentas fallaron",
+        "Error de cuenta",
+        "Error de Steam",
+        "Error:",
+    ]
+
+    if any(palabra.lower() in msg.lower() for palabra in palabras_clave):
         nombre_cuenta = ""
-        match = re.search(r'• `([^`]+)`:', msg)
+        match = re.search(r"• `([^`]+)`:", msg)
+
         if match:
             nombre_cuenta = match.group(1)
-            
+
         tip = "\n\n💡 **Tip:** Revisa el estado con `/cuentas`."
         if nombre_cuenta:
-            tip += f" Si `{nombre_cuenta}` está rota, usa `/delcuenta {nombre_cuenta}` o `/offcuenta {nombre_cuenta}`."
+            tip += (
+                f" Si `{nombre_cuenta}` está rota, usa "
+                f"`/delcuenta {nombre_cuenta}` o "
+                f"`/offcuenta {nombre_cuenta}`."
+            )
         else:
-            tip += " Si una cuenta está rota, usa `/delcuenta <usuario>` para eliminarla."
-            
+            tip += (
+                " Si una cuenta está rota, usa "
+                "`/delcuenta <usuario>` para eliminarla."
+            )
+
         return msg + tip
+
     return msg
 
 
 def _obtener_app_id_de_mod(workshop_id: str) -> str:
-    url = f"https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
+    url = (
+        "https://steamcommunity.com/sharedfiles/"
+        f"filedetails/?id={workshop_id}"
+    )
     try:
         time.sleep(1.5)
-        req = urllib.request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
-        })
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+            },
+        )
         with urllib.request.urlopen(req, timeout=15) as response:
-            html = response.read().decode('utf-8')
+            html = response.read().decode("utf-8")
 
-            match = re.search(r'steamcommunity\.com/app/(\d+)', html)
+            match = re.search(r"steamcommunity\.com/app/(\d+)", html)
             if match:
                 return match.group(1)
 
             match_breadcrumb = re.search(
-                r'<div class="breadcrumbs">.*?href="https://store.steampowered.com/app/(\d+)/',
-                html, re.DOTALL
+                r'<div class="breadcrumbs">.*?'
+                r'href="https://store\.steampowered\.com/app/(\d+)/',
+                html,
+                re.DOTALL,
             )
             if match_breadcrumb:
                 return match_breadcrumb.group(1)
 
     except Exception as e:
-        print(f"[SCRAPING] Error obteniendo AppID del mod {workshop_id}: {e}")
+        print(
+            f"[SCRAPING] Error obteniendo AppID del mod "
+            f"{workshop_id}: {e}"
+        )
     return None
 
 
@@ -125,76 +189,114 @@ def _obtener_cuentas_para_intentar(owner_id: int) -> list[tuple]:
     return cuentas
 
 
-async def _progress_callback(status_msg: Message, percent: float, estado: str, detalle: str):
-    global _last_progress_edit_time, _last_progress_percent, _last_progress_text
-    
+async def _progress_callback(
+    status_msg: Message,
+    percent: float,
+    estado: str,
+    detalle: str,
+):
+    global _last_progress_edit_time
+    global _last_progress_percent
+    global _last_progress_text
+
     bar = _make_progress_bar(percent)
-    texto_actual = f"⚙️ **{estado}**\n`{bar}` {percent:.1f}%\n📝 {detalle}"
-    
+    texto_actual = (
+        f"⚙️ **{estado}**\n"
+        f"`{bar}` {percent:.1f}%\n"
+        f"📝 {detalle}"
+    )
+
     if texto_actual == _last_progress_text:
         return
-        
-    if (time.time() - _last_progress_edit_time > 3.0):
+
+    if (time.time() - _last_progress_edit_time > 3.0
+    or percent < _last_progress_percent
+    or percent >= _last_progress_percent + 10
+    or percent >= 100):
         _last_progress_edit_time = time.time()
         _last_progress_percent = percent
         _last_progress_text = texto_actual
-        
+
         try:
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancelar descarga", callback_data="cancel_download")]])
-            await status_msg.edit_text(texto_actual, reply_markup=kb)
+            kb = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton(
+                        "🛑 Cancelar descarga",
+                        callback_data="cancel_download",
+                    )
+                ]]
+            )
+            await status_msg.edit_text(
+                texto_actual,
+                reply_markup=kb,
+            )
         except Exception:
             pass
 
 
 async def _enviar_info_juego(message: Message, info: dict):
     caption = f"🎮 **{info.get('nombre')}**\n"
-    
+
     if info.get("juego_base"):
         caption += f"🧩 Juego base: {info['juego_base']}\n"
-        
-    generos = info.get('generos')
+
+    generos = info.get("generos")
     if generos:
         caption += f"🏷️ **Géneros:** {generos}\n"
-        
+
     caption += "\n"
 
-    desc = info.get('descripcion', '') or 'Sin descripción.'
-    caption += f"📝 **Descripción:**\n{desc[:800]}{'...' if len(desc) > 800 else ''}\n\n"
+    desc = info.get("descripcion", "") or "Sin descripción."
+    caption += (
+        f"📝 **Descripción:**\n"
+        f"{desc[:800]}{'...' if len(desc) > 800 else ''}\n\n"
+    )
 
-    deps = info.get('dependencias') or []
+    deps = info.get("dependencias") or []
     if deps:
         caption += "🔗 **Dependencias:**\n"
         for dep in deps:
             caption += f"• {dep}\n"
         caption += "\n"
 
-    reqs = info.get('requisitos', '')
+    reqs = info.get("requisitos", "")
     if reqs and reqs != "No especificados.":
         caption += f"💻 **Requisitos:**\n{reqs[:800]}\n"
 
-    cuenta = info.get('cuenta_usada')
+    cuenta = info.get("cuenta_usada")
     if cuenta:
         caption += f"\n👤 **Descargado con:** `{cuenta}`"
 
     try:
-        if info.get('poster'):
-            await message.reply_photo(photo=info['poster'], caption=caption)
+        if info.get("poster"):
+            await message.reply_photo(
+                photo=info["poster"],
+                caption=caption,
+            )
         else:
             await message.reply(caption)
     except Exception:
         await message.reply(caption)
 
 
-async def _enviar_zips_con_progreso(message: Message, zips: list, titulo: str):
+async def _enviar_zips_con_progreso(
+    message: Message,
+    zips: list,
+    titulo: str,
+):
     total = len(zips)
     if total == 0:
-        return await message.reply("⚠️ No se generó ningún archivo ZIP.")
+        return await message.reply(
+            "⚠️ No se generó ningún archivo ZIP."
+        )
 
     for i, zip_path in enumerate(zips, 1):
         file_size = os.path.getsize(zip_path)
         start_time = time.time()
         status_msg = await message.reply(
-            f"⬆️ **Subiendo {titulo}...**\n📦 Parte {i}/{total} ({_format_size(file_size)})\n\n`{_make_progress_bar(0)}` 0.0%"
+            f"⬆️ **Subiendo {titulo}...**\n"
+            f"📦 Parte {i}/{total} ({_format_size(file_size)})\n\n"
+            f"`{_make_progress_bar(0)}` 0.0%"
         )
 
         last_update_time = time.time()
@@ -203,9 +305,16 @@ async def _enviar_zips_con_progreso(message: Message, zips: list, titulo: str):
         async def upload_progress(current, total_bytes):
             nonlocal last_update_time, last_percent
 
-            now_pct = current * 100 / total_bytes if total_bytes else 0
+            now_pct = (
+                current * 100 / total_bytes
+                if total_bytes
+                else 0
+            )
 
-            if (time.time() - last_update_time > 3.5) or (now_pct - last_percent >= 10.0):
+            if (
+                time.time() - last_update_time > 3.5
+                or now_pct - last_percent >= 10.0
+            ):
                 if int(now_pct) == int(last_percent):
                     return
 
@@ -214,15 +323,21 @@ async def _enviar_zips_con_progreso(message: Message, zips: list, titulo: str):
 
                 elapsed = time.time() - start_time
                 speed = current / elapsed if elapsed > 0 else 0
-                eta = (total_bytes - current) / speed if speed > 0 else 0
+                eta = (
+                    (total_bytes - current) / speed
+                    if speed > 0
+                    else 0
+                )
 
                 try:
                     await status_msg.edit_text(
                         f"⬆️ **Subiendo {titulo}...**\n"
                         f"📦 Parte {i}/{total} | {now_pct:.1f}%\n"
                         f"`{_make_progress_bar(now_pct)}`\n"
-                        f"🚀 {_format_size(speed)}/s | ETA: {int(eta)}s\n"
-                        f"📁 {_format_size(current)} / {_format_size(total_bytes)}"
+                        f"🚀 {_format_size(speed)}/s | "
+                        f"ETA: {int(eta)}s\n"
+                        f"📁 {_format_size(current)} / "
+                        f"{_format_size(total_bytes)}"
                     )
                 except Exception:
                     pass
@@ -230,7 +345,7 @@ async def _enviar_zips_con_progreso(message: Message, zips: list, titulo: str):
         try:
             await message.reply_document(
                 document=zip_path,
-                caption=f"",
+                caption="",
                 progress=upload_progress,
             )
             try:
@@ -250,7 +365,10 @@ async def enviar_mensaje_inicio(app: Client, owner_id: int):
     try:
         await app.send_message(
             owner_id,
-            f"✅ **Bot de Steam iniciado**\n\nLímite: **{MAX_GAME_SIZE_GB} GB**\nPartes ZIP: **{ZIP_PART_MB} MB**"
+            f"✅ **Bot de Steam iniciado**\n\n"
+            f"Límite: **{MAX_GAME_SIZE_GB} GB**\n"
+            f"Partes ZIP: **{ZIP_PART_MB} MB**\n"
+            f"• **Libre:** {obtener_espacio_libre_gb():.2f} GB",
         )
     except Exception:
         pass
@@ -262,11 +380,22 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_start(client, message: Message):
         if message.from_user and message.from_user.id == owner_id:
             kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("📖 Ayuda", callback_data="help_btn")],
-                [InlineKeyboardButton("🧹 Limpiar Temporales", callback_data="clean_temp")]
+                [
+                    InlineKeyboardButton(
+                        "📖 Ayuda",
+                        callback_data="help_btn",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🧹 Limpiar Temporales",
+                        callback_data="clean_temp",
+                    )
+                ],
             ])
             await message.reply(
-                "👋 **Hola, Administrador**\nEnvíame un enlace de Steam (juego o mod).",
+                "👋 **Hola, Administrador**\n"
+                "Envíame un enlace de Steam (juego o mod).",
                 reply_markup=kb,
             )
         else:
@@ -276,14 +405,25 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_help(client, message: Message):
         await message.reply(
             "🛠️ **Comandos**\n\n"
-            "**Cuenta personal:**\n• `/cuenta <user> <pass>`\n• `/cuenta anonimo`\n\n"
-            "**Pool de cuentas:**\n• `/addcuenta <user> <pass>`\n• `/delcuenta <user>`\n• `/cuentas`\n• `/oncuenta <user>`\n• `/offcuenta <user>`\n\n"
-            "**Sistema:**\n• `/status` — Espacio libre y límites.\n• `/limpiar` — Borra temporales.\n\n"
-            "**Descargas:**\n• Envía un enlace de juego o de mod del Workshop.\n\n"
+            "**Cuenta personal:**\n"
+            "• `/cuenta <user> <pass>`\n"
+            "• `/cuenta anonimo`\n\n"
+            "**Pool de cuentas:**\n"
+            "• `/addcuenta <user> <pass>`\n"
+            "• `/delcuenta <user>`\n"
+            "• `/cuentas`\n"
+            "• `/oncuenta <user>`\n"
+            "• `/offcuenta <user>`\n\n"
+            "**Sistema:**\n"
+            "• `/status` — Espacio libre y límites.\n"
+            "• `/limpiar` — Borra temporales.\n\n"
+            "**Descargas:**\n"
+            "• Envía un enlace de juego o de mod del Workshop.\n\n"
             "**Búsqueda Inline:**\n"
             "• `@TuBot juego` — Buscar juego.\n"
             "• `@TuBot mods <juego/id>` — Listar mods populares.\n"
-            "• `@TuBot mods <juego/id> | <mod>` — Buscar mod específico.\n"
+            "• `@TuBot mods <juego/id> | <mod>` — "
+            "Buscar mod específico.\n"
             "• `@TuBot dlc <juego>` — Listar los DLCs de un juego."
         )
 
@@ -293,12 +433,23 @@ def register_handlers(app: Client, owner_id: int):
         if not args:
             user, _ = obtener_cuenta(owner_id)
             estado = f"`{user}`" if user else "Anónimo"
-            return await message.reply(f"👤 **Cuenta personal:** {estado}\n\nUsa `/cuenta <usuario> <contraseña>`.")
+            return await message.reply(
+                f"👤 **Cuenta personal:** {estado}\n\n"
+                "Usa `/cuenta <usuario> <contraseña>`."
+            )
+
         if args[0].lower() in ("remove", "anonimo"):
             eliminar_cuenta(owner_id)
-            return await message.reply("✅ Cuenta personal eliminada. Modo Anónimo activado.")
+            return await message.reply(
+                "✅ Cuenta personal eliminada. "
+                "Modo Anónimo activado."
+            )
+
         if len(args) != 2:
-            return await message.reply("❌ Uso: `/cuenta <usuario> <contraseña>`")
+            return await message.reply(
+                "❌ Uso: `/cuenta <usuario> <contraseña>`"
+            )
+
         guardar_cuenta(owner_id, args[0], args[1])
         try:
             await message.delete()
@@ -310,10 +461,14 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_addcuenta(client, message: Message):
         args = message.command[1:]
         if len(args) < 2:
-            return await message.reply("❌ Uso: `/addcuenta <usuario> <contraseña> [nota]`")
+            return await message.reply(
+                "❌ Uso: `/addcuenta <usuario> <contraseña> [nota]`"
+            )
+
         username, password = args[0], args[1]
         nota = " ".join(args[2:]) if len(args) > 2 else ""
         ok, msg = agregar_cuenta_pool(username, password, nota)
+
         try:
             await message.delete()
         except Exception:
@@ -324,21 +479,34 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_delcuenta(client, message: Message):
         args = message.command[1:]
         if len(args) != 1:
-            return await message.reply("❌ Uso: `/delcuenta <usuario>`")
+            return await message.reply(
+                "❌ Uso: `/delcuenta <usuario>`"
+            )
+
         if eliminar_cuenta_pool(args[0]):
-            await message.reply(f"✅ Cuenta `{args[0]}` eliminada del pool.")
+            await message.reply(
+                f"✅ Cuenta `{args[0]}` eliminada del pool."
+            )
         else:
-            await message.reply(f"❌ No existe `{args[0]}` en el pool.")
+            await message.reply(
+                f"❌ No existe `{args[0]}` en el pool."
+            )
 
     @app.on_message(filters.command("cuentas") & filters.user(owner_id))
     async def cmd_cuentas(client, message: Message):
         rows = listar_cuentas_pool(solo_activas=False)
         if not rows:
-            return await message.reply("📭 No hay cuentas en el pool.\nUsa `/addcuenta <user> <pass>`.")
-        
+            return await message.reply(
+                "📭 No hay cuentas en el pool.\n"
+                "Usa `/addcuenta <user> <pass>`."
+            )
+
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
-        cur.execute("SELECT username, nota, activa, ultima_vez FROM steam_accounts_pool ORDER BY id ASC")
+        cur.execute(
+            "SELECT username, nota, activa, ultima_vez "
+            "FROM steam_accounts_pool ORDER BY id ASC"
+        )
         full = cur.fetchall()
         conn.close()
 
@@ -351,6 +519,7 @@ def register_handlers(app: Client, owner_id: int):
             if ultima:
                 linea += f" (usada: {ultima[:10]})"
             texto += linea + "\n"
+
         texto += "\n🔒 Contraseñas ocultas."
         await message.reply(texto)
 
@@ -358,9 +527,14 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_offcuenta(client, message: Message):
         args = message.command[1:]
         if len(args) != 1:
-            return await message.reply("❌ Uso: `/offcuenta <usuario>`")
+            return await message.reply(
+                "❌ Uso: `/offcuenta <usuario>`"
+            )
+
         if desactivar_cuenta_pool(args[0]):
-            await message.reply(f"🔴 Cuenta `{args[0]}` desactivada.")
+            await message.reply(
+                f"🔴 Cuenta `{args[0]}` desactivada."
+            )
         else:
             await message.reply(f"❌ No existe `{args[0]}`.")
 
@@ -368,9 +542,14 @@ def register_handlers(app: Client, owner_id: int):
     async def cmd_oncuenta(client, message: Message):
         args = message.command[1:]
         if len(args) != 1:
-            return await message.reply("❌ Uso: `/oncuenta <usuario>`")
+            return await message.reply(
+                "❌ Uso: `/oncuenta <usuario>`"
+            )
+
         if activar_cuenta_pool(args[0]):
-            await message.reply(f"🟢 Cuenta `{args[0]}` activada.")
+            await message.reply(
+                f"🟢 Cuenta `{args[0]}` activada."
+            )
         else:
             await message.reply(f"❌ No existe `{args[0]}`.")
 
@@ -398,31 +577,54 @@ def register_handlers(app: Client, owner_id: int):
         except Exception as e:
             await message.reply(f"❌ Error: {e}")
 
-    @app.on_message(filters.text & filters.user(owner_id) & ~filters.command([
-        "start", "help", "cuenta", "status", "mod", "limpiar",
-        "addcuenta", "delcuenta", "cuentas", "oncuenta", "offcuenta",
-    ]))
+    @app.on_message(
+        filters.text
+        & filters.user(owner_id)
+        & ~filters.command([
+            "start", "help", "cuenta", "status", "mod", "limpiar",
+            "addcuenta", "delcuenta", "cuentas", "oncuenta",
+            "offcuenta",
+        ])
+    )
     async def manejar_enlace(client, message: Message):
         texto = message.text.strip()
-        match_juego = re.search(r'store\.steampowered\.com/app/(\d+)', texto)
+        match_juego = re.search(
+            r"store\.steampowered\.com/app/(\d+)",
+            texto,
+        )
         match_workshop = re.search(
-            r'steamcommunity\.com/(?:sharedfiles/filedetails/\?id=|workshop/filedetails/\?id=)(\d+)',
+            r"steamcommunity\.com/"
+            r"(?:sharedfiles/filedetails/\?id=|"
+            r"workshop/filedetails/\?id=)(\d+)",
             texto,
         )
 
         if not match_juego and not match_workshop:
-            return await message.reply("❌ Enlace no reconocido. Envía un enlace de la tienda de Steam o del Workshop.")
+            return await message.reply(
+                "❌ Enlace no reconocido. Envía un enlace de "
+                "la tienda de Steam o del Workshop."
+            )
 
         cuentas = _obtener_cuentas_para_intentar(owner_id)
-        
+
         cancel_event = asyncio.Event()
         _active_downloads[message.chat.id] = cancel_event
-        
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancelar descarga", callback_data="cancel_download")]])
+
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🛑 Cancelar descarga",
+                    callback_data="cancel_download",
+                )
+            ]
+        ])
 
         if match_juego:
             app_id = match_juego.group(1)
-            status_msg = await message.reply(f"🎮 **Preparando descarga del AppID {app_id}...**", reply_markup=kb)
+            status_msg = await message.reply(
+                f"🎮 **Preparando descarga del AppID {app_id}...**",
+                reply_markup=kb,
+            )
 
             async def progress_cb(pct, est, det):
                 await _progress_callback(status_msg, pct, est, det)
@@ -430,24 +632,40 @@ def register_handlers(app: Client, owner_id: int):
             async def pedir_codigo_2fa():
                 global _pending_2fa_future
                 try:
-                    await status_msg.edit_text("🔐 **Steam Guard detectado.**\nPor favor, envía el código de verificación (2FA):")
+                    await status_msg.edit_text(
+                        "🔐 **Steam Guard detectado.**\n"
+                        "Por favor, envía el código de verificación (2FA):"
+                    )
                 except Exception:
                     pass
-                _pending_2fa_future = asyncio.get_running_loop().create_future()
+
+                _pending_2fa_future = (
+                    asyncio.get_running_loop().create_future()
+                )
                 try:
-                    return await asyncio.wait_for(_pending_2fa_future, timeout=300)
+                    return await asyncio.wait_for(
+                        _pending_2fa_future,
+                        timeout=300,
+                    )
                 except asyncio.TimeoutError:
                     return None
 
             exito, msg, zips, info_juego = await procesar_juego(
-                app_id, cuentas, progress_cb, code_callback=pedir_codigo_2fa, cancel_event=cancel_event
+                app_id,
+                cuentas,
+                progress_cb,
+                code_callback=pedir_codigo_2fa,
+                cancel_event=cancel_event,
             )
-            
+
             _active_downloads.pop(message.chat.id, None)
 
             if not exito:
                 try:
-                    return await status_msg.edit_text(_formatear_error_cuentas(msg), reply_markup=None)
+                    return await status_msg.edit_text(
+                        _formatear_error_cuentas(msg),
+                        reply_markup=None,
+                    )
                 except Exception:
                     return
 
@@ -461,11 +679,18 @@ def register_handlers(app: Client, owner_id: int):
                 pass
 
             await _enviar_info_juego(message, info_juego)
-            await _enviar_zips_con_progreso(message, zips, info_juego["nombre"])
+            await _enviar_zips_con_progreso(
+                message,
+                zips,
+                info_juego["nombre"],
+            )
 
         elif match_workshop:
             workshop_id = match_workshop.group(1)
-            status_msg = await message.reply(f"🛠️ **Analizando mod ID:** `{workshop_id}`...", reply_markup=kb)
+            status_msg = await message.reply(
+                f"🛠️ **Analizando mod ID:** `{workshop_id}`...",
+                reply_markup=kb,
+            )
 
             app_id = _obtener_app_id_de_mod(workshop_id)
 
@@ -473,16 +698,21 @@ def register_handlers(app: Client, owner_id: int):
                 _active_downloads.pop(message.chat.id, None)
                 try:
                     return await status_msg.edit_text(
-                        f"❌ No se pudo detectar el juego base de este mod.\n\n"
+                        f"❌ No se pudo detectar el juego base "
+                        f"de este mod.\n\n"
                         f"Usa el comando manual:\n"
                         f"<code>/mod 108600 {workshop_id}</code>",
-                        reply_markup=None
+                        reply_markup=None,
                     )
                 except Exception:
                     return
 
             try:
-                await status_msg.edit_text(f"🎮 Juego base detectado (AppID: {app_id}).\nPreparando descarga del mod...", reply_markup=kb)
+                await status_msg.edit_text(
+                    f"🎮 Juego base detectado (AppID: {app_id}).\n"
+                    "Preparando descarga del mod...",
+                    reply_markup=kb,
+                )
             except Exception:
                 pass
 
@@ -492,25 +722,41 @@ def register_handlers(app: Client, owner_id: int):
             async def pedir_codigo_2fa_mod():
                 global _pending_2fa_future
                 try:
-                    await status_msg.edit_text("🔐 **Steam Guard detectado.**\nPor favor, envía el código de verificación (2FA):")
+                    await status_msg.edit_text(
+                        "🔐 **Steam Guard detectado.**\n"
+                        "Por favor, envía el código de verificación (2FA):"
+                    )
                 except Exception:
                     pass
-                _pending_2fa_future = asyncio.get_running_loop().create_future()
+
+                _pending_2fa_future = (
+                    asyncio.get_running_loop().create_future()
+                )
                 try:
-                    return await asyncio.wait_for(_pending_2fa_future, timeout=300)
+                    return await asyncio.wait_for(
+                        _pending_2fa_future,
+                        timeout=300,
+                    )
                 except asyncio.TimeoutError:
                     return None
 
             exito, msg, zips, info_juego = await procesar_mod(
-                app_id, workshop_id, cuentas, progress_cb_mod,
-                code_callback=pedir_codigo_2fa_mod, cancel_event=cancel_event
+                app_id,
+                workshop_id,
+                cuentas,
+                progress_cb_mod,
+                code_callback=pedir_codigo_2fa_mod,
+                cancel_event=cancel_event,
             )
-            
+
             _active_downloads.pop(message.chat.id, None)
 
             if not exito:
                 try:
-                    return await status_msg.edit_text(_formatear_error_cuentas(msg), reply_markup=None)
+                    return await status_msg.edit_text(
+                        _formatear_error_cuentas(msg),
+                        reply_markup=None,
+                    )
                 except Exception:
                     return
 
@@ -524,21 +770,38 @@ def register_handlers(app: Client, owner_id: int):
                 pass
 
             await _enviar_info_juego(message, info_juego)
-            await _enviar_zips_con_progreso(message, zips, info_juego["nombre"])
+            await _enviar_zips_con_progreso(
+                message,
+                zips,
+                info_juego["nombre"],
+            )
 
     @app.on_message(filters.command("mod") & filters.user(owner_id))
     async def cmd_mod(client, message: Message):
         args = message.command[1:]
         if len(args) != 2:
-            return await message.reply("Uso manual: <code>/mod APP_ID WORKSHOP_ID</code>")
+            return await message.reply(
+                "Uso manual: <code>/mod APP_ID WORKSHOP_ID</code>"
+            )
+
         app_id, workshop_id = args
         cuentas = _obtener_cuentas_para_intentar(owner_id)
-        
+
         cancel_event = asyncio.Event()
         _active_downloads[message.chat.id] = cancel_event
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancelar descarga", callback_data="cancel_download")]])
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🛑 Cancelar descarga",
+                    callback_data="cancel_download",
+                )
+            ]
+        ])
 
-        status_msg = await message.reply(f"🛠️ **Preparando descarga del mod {workshop_id}...**", reply_markup=kb)
+        status_msg = await message.reply(
+            f"🛠️ **Preparando descarga del mod {workshop_id}...**",
+            reply_markup=kb,
+        )
 
         async def progress_cb(pct, est, det):
             await _progress_callback(status_msg, pct, est, det)
@@ -546,24 +809,41 @@ def register_handlers(app: Client, owner_id: int):
         async def pedir_codigo_2fa():
             global _pending_2fa_future
             try:
-                await status_msg.edit_text("🔐 **Steam Guard detectado.**\nPor favor, envía el código de verificación (2FA):")
+                await status_msg.edit_text(
+                    "🔐 **Steam Guard detectado.**\n"
+                    "Por favor, envía el código de verificación (2FA):"
+                )
             except Exception:
                 pass
-            _pending_2fa_future = asyncio.get_running_loop().create_future()
+
+            _pending_2fa_future = (
+                asyncio.get_running_loop().create_future()
+            )
             try:
-                return await asyncio.wait_for(_pending_2fa_future, timeout=300)
+                return await asyncio.wait_for(
+                    _pending_2fa_future,
+                    timeout=300,
+                )
             except asyncio.TimeoutError:
                 return None
 
         exito, msg, zips, info_juego = await procesar_mod(
-            app_id, workshop_id, cuentas, progress_cb, code_callback=pedir_codigo_2fa, cancel_event=cancel_event
+            app_id,
+            workshop_id,
+            cuentas,
+            progress_cb,
+            code_callback=pedir_codigo_2fa,
+            cancel_event=cancel_event,
         )
-        
+
         _active_downloads.pop(message.chat.id, None)
 
         if not exito:
             try:
-                return await status_msg.edit_text(_formatear_error_cuentas(msg), reply_markup=None)
+                return await status_msg.edit_text(
+                    _formatear_error_cuentas(msg),
+                    reply_markup=None,
+                )
             except Exception:
                 return
 
@@ -576,37 +856,61 @@ def register_handlers(app: Client, owner_id: int):
         except Exception:
             pass
 
-        await _enviar_zips_con_progreso(message, zips, info_juego["nombre"])
+        await _enviar_zips_con_progreso(
+            message,
+            zips,
+            info_juego["nombre"],
+        )
 
     @app.on_message(filters.text & filters.user(owner_id))
     async def recibir_codigo_2fa(client, message: Message):
         global _pending_2fa_future
-        if _pending_2fa_future and not _pending_2fa_future.done() and "http" not in message.text:
+        if (
+            _pending_2fa_future
+            and not _pending_2fa_future.done()
+            and "http" not in message.text
+        ):
             codigo = message.text.strip()
             _pending_2fa_future.set_result(codigo)
             _pending_2fa_future = None
-            await message.reply("✅ Código recibido. Continuando descarga...")
+            await message.reply(
+                "✅ Código recibido. Continuando descarga..."
+            )
 
     @app.on_callback_query(filters.user(owner_id))
     async def handle_callbacks(client, callback):
         if callback.data == "help_btn":
             await callback.answer()
             await callback.message.reply(
-                "🛠️ Usa `/cuenta user pass` o `/addcuenta user pass`.\n"
+                "🛠️ Usa `/cuenta user pass` o "
+                "`/addcuenta user pass`.\n"
                 "Envía un enlace para descargar."
             )
+
         elif callback.data == "cancel_download":
             chat_id = callback.message.chat.id
             if chat_id in _active_downloads:
                 _active_downloads[chat_id].set()
-                await callback.answer("🛑 Cancelando descarga, por favor espera...", show_alert=True)
+                await callback.answer(
+                    "🛑 Cancelando descarga, por favor espera...",
+                    show_alert=True,
+                )
             else:
-                await callback.answer("No hay descargas activas en este chat.", show_alert=True)
+                await callback.answer(
+                    "No hay descargas activas en este chat.",
+                    show_alert=True,
+                )
+
         elif callback.data == "clean_temp":
-            await callback.answer("🧹 Limpiando archivos temporales...", show_alert=True)
+            await callback.answer(
+                "🧹 Limpiando archivos temporales...",
+                show_alert=True,
+            )
             try:
                 limpiar_todo()
-                await callback.message.reply("✅ Espacio temporal liberado.")
+                await callback.message.reply(
+                    "✅ Espacio temporal liberado."
+                )
             except Exception as e:
                 await callback.message.reply(f"❌ Error al limpiar: {e}")
 
@@ -620,23 +924,37 @@ def register_handlers(app: Client, owner_id: int):
                     InlineQueryResultArticle(
                         title="🔍 Buscar Juego",
                         description="Escribe el nombre de un juego...",
-                        input_message_content=InputTextMessageContent("🔍 Usa el bot en modo inline para buscar juegos de Steam."),
+                        input_message_content=InputTextMessageContent(
+                            "🔍 Usa el bot en modo inline "
+                            "para buscar juegos de Steam."
+                        ),
                     ),
                     InlineQueryResultArticle(
                         title="🧩 Buscar Mods (Workshop)",
                         description="Escribe: mods <juego o id>",
-                        input_message_content=InputTextMessageContent("🧩 Escribe `mods <juego o id>` para listar mods."),
+                        input_message_content=InputTextMessageContent(
+                            "🧩 Escribe `mods <juego o id>` "
+                            "para listar mods."
+                        ),
                     ),
                     InlineQueryResultArticle(
                         title="🧩 Buscar Mod Específico",
-                        description="Escribe: mods <juego o id> | <nombre mod>",
-                        input_message_content=InputTextMessageContent("🧩 Escribe `mods <juego o id> | <mod>` para buscar uno en específico."),
+                        description=(
+                            "Escribe: mods <juego o id> | <nombre mod>"
+                        ),
+                        input_message_content=InputTextMessageContent(
+                            "🧩 Escribe `mods <juego o id> | <mod>` "
+                            "para buscar uno en específico."
+                        ),
                     ),
                     InlineQueryResultArticle(
                         title="📦 Listar DLCs de un Juego",
                         description="Escribe: dlc <nombre del juego>",
-                        input_message_content=InputTextMessageContent("📦 Escribe `dlc <juego>` para ver sus DLCs."),
-                    )
+                        input_message_content=InputTextMessageContent(
+                            "📦 Escribe `dlc <juego>` "
+                            "para ver sus DLCs."
+                        ),
+                    ),
                 ],
                 cache_time=5,
                 is_personal=True,
@@ -653,7 +971,7 @@ def register_handlers(app: Client, owner_id: int):
         if termino.lower().startswith("mods "):
             es_busqueda_mods = True
             resto = termino[5:].strip()
-            
+
             if not resto:
                 await inline_query.answer([], cache_time=0)
                 return
@@ -668,15 +986,22 @@ def register_handlers(app: Client, owner_id: int):
                 search_text = partes[1].strip()
             else:
                 appid_mod = resolver_appid(resto)
-            
+
             if not appid_mod:
                 await inline_query.answer(
-                    results=[InlineQueryResultArticle(
-                        title="❌ Juego no encontrado", 
-                        description=f"No se pudo identificar el juego: {resto}", 
-                        input_message_content=InputTextMessageContent(f"No encontré el juego **{resto}**.")
-                    )], 
-                    cache_time=10, is_personal=True
+                    results=[
+                        InlineQueryResultArticle(
+                            title="❌ Juego no encontrado",
+                            description=(
+                                f"No se pudo identificar el juego: {resto}"
+                            ),
+                            input_message_content=InputTextMessageContent(
+                                f"No encontré el juego **{resto}**."
+                            ),
+                        )
+                    ],
+                    cache_time=10,
+                    is_personal=True,
                 )
                 return
 
@@ -686,16 +1011,23 @@ def register_handlers(app: Client, owner_id: int):
             if not resto:
                 await inline_query.answer([], cache_time=0)
                 return
-            
+
             appid_dlc = resolver_appid(resto)
             if not appid_dlc:
                 await inline_query.answer(
-                    results=[InlineQueryResultArticle(
-                        title="❌ Juego no encontrado", 
-                        description=f"No se pudo identificar el juego: {resto}", 
-                        input_message_content=InputTextMessageContent(f"No encontré el juego **{resto}**.")
-                    )], 
-                    cache_time=10, is_personal=True
+                    results=[
+                        InlineQueryResultArticle(
+                            title="❌ Juego no encontrado",
+                            description=(
+                                f"No se pudo identificar el juego: {resto}"
+                            ),
+                            input_message_content=InputTextMessageContent(
+                                f"No encontré el juego **{resto}**."
+                            ),
+                        )
+                    ],
+                    cache_time=10,
+                    is_personal=True,
                 )
                 return
 
@@ -703,15 +1035,24 @@ def register_handlers(app: Client, owner_id: int):
 
         if es_busqueda_dlc:
             dlcs = obtener_dlcs_juego(appid_dlc)
-            
+
             if not dlcs:
                 await inline_query.answer(
-                    results=[InlineQueryResultArticle(
-                        title="❌ Sin DLCs", 
-                        description=f"El juego no tiene DLCs o no se pudieron cargar.", 
-                        input_message_content=InputTextMessageContent("Este juego no tiene DLCs registrados en Steam.")
-                    )], 
-                    cache_time=10, is_personal=True
+                    results=[
+                        InlineQueryResultArticle(
+                            title="❌ Sin DLCs",
+                            description=(
+                                "El juego no tiene DLCs o no se "
+                                "pudieron cargar."
+                            ),
+                            input_message_content=InputTextMessageContent(
+                                "Este juego no tiene DLCs "
+                                "registrados en Steam."
+                            ),
+                        )
+                    ],
+                    cache_time=10,
+                    is_personal=True,
                 )
                 return
 
@@ -727,44 +1068,75 @@ def register_handlers(app: Client, owner_id: int):
                         input_message_content=InputTextMessageContent(
                             texto_mensaje,
                             parse_mode=enums.ParseMode.MARKDOWN,
-                            link_preview_options=LinkPreviewOptions(is_disabled=False),
+                            link_preview_options=LinkPreviewOptions(
+                                is_disabled=False
+                            ),
                         ),
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Ver en Steam", url=url)]]),
+                        reply_markup=InlineKeyboardMarkup([
+                            [
+                                InlineKeyboardButton(
+                                    "🛒 Ver en Steam",
+                                    url=url,
+                                )
+                            ]
+                        ]),
                     )
                 )
-                
+
         elif es_busqueda_mods:
-            mods = buscar_mods_workshop(appid_mod, search_text, max_resultados=30)
-            
+            mods = buscar_mods_workshop(
+                appid_mod,
+                search_text,
+                max_resultados=30,
+            )
+
             if not mods:
                 await inline_query.answer(
-                    results=[InlineQueryResultArticle(
-                        title="❌ Sin resultados", 
-                        description=f"No se encontraron mods en el Workshop.", 
-                        input_message_content=InputTextMessageContent("No encontré mods en el Workshop para esa búsqueda.")
-                    )], 
-                    cache_time=10, is_personal=True
+                    results=[
+                        InlineQueryResultArticle(
+                            title="❌ Sin resultados",
+                            description=(
+                                "No se encontraron mods en el Workshop."
+                            ),
+                            input_message_content=InputTextMessageContent(
+                                "No encontré mods en el Workshop "
+                                "para esa búsqueda."
+                            ),
+                        )
+                    ],
+                    cache_time=10,
+                    is_personal=True,
                 )
                 return
 
-            ids_a_consultar = [m["id"] for m in mods[:20]]
-            detalles_lote = _obtener_detalles_varios_mods(ids_a_consultar)
+            ids_a_consultar = [mod["id"] for mod in mods[:20]]
+            detalles_lote = _obtener_detalles_varios_mods(
+                ids_a_consultar
+            )
 
             for mod in mods:
                 mod_id = mod["id"]
                 url = mod["url"]
                 info = detalles_lote.get(mod_id, {})
-                
-                descripcion = info.get("descripcion", "Sin descripción.")
+
+                descripcion = info.get(
+                    "descripcion",
+                    "Sin descripción.",
+                )
                 deps = info.get("dependencias", [])
 
                 texto_mensaje = f"🧩 **{mod['name']}**\n\n"
                 if deps:
                     texto_mensaje += "🔗 **Dependencias requeridas:**\n"
-                    for dep in deps: texto_mensaje += f"• {dep}\n"
+                    for dep in deps:
+                        texto_mensaje += f"• {dep}\n"
                     texto_mensaje += "\n"
-                
-                desc_corta = descripcion[:300] + "..." if len(descripcion) > 300 else descripcion
+
+                desc_corta = (
+                    descripcion[:300] + "..."
+                    if len(descripcion) > 300
+                    else descripcion
+                )
                 texto_mensaje += f"📝 {desc_corta}\n\n{url}"
 
                 results.append(
@@ -775,29 +1147,53 @@ def register_handlers(app: Client, owner_id: int):
                         input_message_content=InputTextMessageContent(
                             texto_mensaje,
                             parse_mode=enums.ParseMode.MARKDOWN,
-                            link_preview_options=LinkPreviewOptions(is_disabled=False),
+                            link_preview_options=LinkPreviewOptions(
+                                is_disabled=False
+                            ),
                         ),
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Ver en Workshop", url=url)]]),
+                        reply_markup=InlineKeyboardMarkup([
+                            [
+                                InlineKeyboardButton(
+                                    "🛒 Ver en Workshop",
+                                    url=url,
+                                )
+                            ]
+                        ]),
                     )
                 )
+
         else:
-            juegos = buscar_juegos_steam(termino_busqueda, max_resultados=30)
+            juegos = buscar_juegos_steam(
+                termino_busqueda,
+                max_resultados=30,
+            )
             if not juegos:
                 await inline_query.answer(
-                    results=[InlineQueryResultArticle(
-                        title="❌ Sin resultados", 
-                        description=f"No se encontró nada para: {termino_busqueda}", 
-                        input_message_content=InputTextMessageContent(f"No encontré juegos para **{termino_busqueda}** en Steam.")
-                    )], 
-                    cache_time=10, is_personal=True
+                    results=[
+                        InlineQueryResultArticle(
+                            title="❌ Sin resultados",
+                            description=(
+                                f"No se encontró nada para: "
+                                f"{termino_busqueda}"
+                            ),
+                            input_message_content=InputTextMessageContent(
+                                "No encontré juegos para "
+                                f"**{termino_busqueda}** en Steam."
+                            ),
+                        )
+                    ],
+                    cache_time=10,
+                    is_personal=True,
                 )
                 return
 
             for i, juego in enumerate(juegos):
                 url = juego["url"]
-                
+
                 if i < 15:
-                    detalles = obtener_detalles_juego_cached(juego["id"])
+                    detalles = obtener_detalles_juego_cached(
+                        juego["id"]
+                    )
                     espacio = detalles["espacio"]
                     generos = detalles["generos"]
                     descripcion = detalles["descripcion"]
@@ -809,22 +1205,40 @@ def register_handlers(app: Client, owner_id: int):
                 texto_mensaje = f"🎮 **{juego['name']}**\n"
                 texto_mensaje += f"💾 Espacio mínimo: {espacio}\n"
                 texto_mensaje += f"{url}\n"
-                
-                if generos: texto_mensaje += f"🏷️ **Géneros:** {generos}\n"
-                if descripcion: texto_mensaje += f"\n📝 {descripcion}"
+
+                if generos:
+                    texto_mensaje += f"🏷️ **Géneros:** {generos}\n"
+                if descripcion:
+                    texto_mensaje += f"\n📝 {descripcion}"
 
                 results.append(
                     InlineQueryResultArticle(
                         title=juego["name"],
-                        description=f"💾 {espacio}  ·  🏷️ {generos or 'N/A'}  ·  {url}",
+                        description=(
+                            f"💾 {espacio}  ·  "
+                            f"🏷️ {generos or 'N/A'}  ·  {url}"
+                        ),
                         thumb_url=juego["tiny_image"],
                         input_message_content=InputTextMessageContent(
                             texto_mensaje,
                             parse_mode=enums.ParseMode.MARKDOWN,
-                            link_preview_options=LinkPreviewOptions(is_disabled=False),
+                            link_preview_options=LinkPreviewOptions(
+                                is_disabled=False
+                            ),
                         ),
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Ver en Steam", url=url)]]),
+                        reply_markup=InlineKeyboardMarkup([
+                            [
+                                InlineKeyboardButton(
+                                    "🛒 Ver en Steam",
+                                    url=url,
+                                )
+                            ]
+                        ]),
                     )
                 )
 
-        await inline_query.answer(results=results, cache_time=60, is_personal=True)
+        await inline_query.answer(
+            results=results,
+            cache_time=60,
+            is_personal=True,
+        )

@@ -999,18 +999,35 @@ async def ejecutar_depotdownloader(
 
         await process.wait()
 
-        if "Invalid Password" in salida:
+        salida_lower = salida.lower()
+
+        if "invalid password" in salida_lower:
             return False, "🔑 Contraseña incorrecta."
 
         if (
-            "No subscription" in salida
-            or "No licenses" in salida
+            "no subscription" in salida_lower
+            or "no licenses" in salida_lower
+            or "no license" in salida_lower
+            or "cuenta sin licencia" in salida_lower
         ):
             return (
                 False,
                 "🚫 La cuenta no tiene licencia "
                 "para este juego.",
             )
+
+        frases_sin_acceso = (
+            "access unavailable",
+            "access denied",
+            "no access",
+            "not authorized",
+            "not available for this account",
+            "acceso no disponible",
+            "acceso no disponible para esta cuenta",
+        )
+
+        if any(frase in salida_lower for frase in frases_sin_acceso):
+            return False, "🚫 La cuenta no tiene acceso disponible."
 
         if code_asked and process.returncode != 0:
             return (
@@ -1086,17 +1103,15 @@ async def comprimir_en_partes(
     buffer = ""
     ultimo_detalle = "Iniciando compresión con 7-Zip..."
     porcentaje_actual = 0.0
-    porcentaje_real_detectado = False
+    siguiente_aviso = 10
     last_update = 0.0
-    inicio_compresion = time.time()
 
     while True:
         if cancel_event and cancel_event.is_set():
             proc.kill()
             await proc.wait()
             raise RuntimeError(
-                "🛑 Compresión cancelada "
-                "por el usuario."
+                "🛑 Compresión cancelada por el usuario."
             )
 
         try:
@@ -1112,100 +1127,102 @@ async def comprimir_en_partes(
         if not chunk:
             break
 
-        buffer += chunk.decode(errors="ignore")
+        texto = chunk.decode(errors="ignore")
+        buffer += texto
 
-        # El progreso de consola de 7-Zip suele actualizarse con \r.
-        lineas_procesar = re.split(r"[\r\n]+", buffer)
-        buffer = lineas_procesar.pop()
+        # 7-Zip puede actualizar el porcentaje usando \r en vez de \n.
+        lineas = re.split(r"[\r\n]+", buffer)
+        buffer = lineas.pop()
 
-        for linea in lineas_procesar:
-            linea = _limpiar_salida_proceso(linea)
-            if not linea:
-                continue
+        for linea in lineas:
+            linea_limpia = _limpiar_salida_proceso(linea)
+            if linea_limpia:
+                ultimo_detalle = linea_limpia[:180]
 
-            ultimo_detalle = linea[:180]
-            porcentaje = _extraer_porcentaje(linea)
+        # Examina también el fragmento que aún no termina en salto de línea.
+        fragmento = _limpiar_salida_proceso(buffer)
+        if fragmento:
+            ultimo_detalle = fragmento[:180]
 
-            if porcentaje is not None:
-                porcentaje_actual = porcentaje
-                porcentaje_real_detectado = True
+        porcentaje = _extraer_porcentaje(texto)
+        if porcentaje is None:
+            porcentaje = _extraer_porcentaje(buffer)
 
-        if progress and time.time() - last_update >= 2.5:
+        if porcentaje is not None:
+            # La barra no debe retroceder si la salida repite porcentajes.
+            porcentaje_actual = max(porcentaje_actual, porcentaje)
+            porcentaje_actual = min(porcentaje_actual, 100.0)
+
+            if progress and porcentaje_actual >= siguiente_aviso:
+                # Notifica el último múltiplo de 10 alcanzado.
+                porcentaje_barra = min(
+                    90,
+                    int(porcentaje_actual // 10) * 10,
+                )
+
+                await progress(
+                    float(porcentaje_barra),
+                    "Comprimiendo con 7-Zip...",
+                    (
+                        f"📊 Progreso de compresión: "
+                        f"{porcentaje_actual:.1f}%\n"
+                        f"🧩 Tamaño por parte: {ZIP_PART_MB} MB\n"
+                        f"📝 {ultimo_detalle}"
+                    ),
+                )
+
+                siguiente_aviso = (
+                    int(porcentaje_actual // 10) * 10
+                ) + 10
+
+        # Conserva un fragmento corto por si un porcentaje llega partido
+        # entre dos lecturas del proceso.
+        buffer = buffer[-80:]
+
+        # En caso de que 7-Zip tarde en informar el siguiente porcentaje,
+        # mantiene actualizado el detalle sin cambiar la barra.
+        if (
+            progress
+            and time.time() - last_update >= 10
+            and porcentaje_actual < 100
+        ):
             last_update = time.time()
-            bytes_origen = await asyncio.to_thread(
-                _tamano_carpeta,
-                origen,
-            )
-            tiempo_transcurrido = max(
-                time.time() - inicio_compresion,
-                0.1,
-            )
-            velocidad = bytes_origen / tiempo_transcurrido
-
-            if porcentaje_real_detectado:
-                texto_progreso = (
-                    f"📊 Progreso reportado por 7-Zip: "
-                    f"{porcentaje_actual:.1f}%"
-                )
-            else:
-                texto_progreso = (
-                    "7-Zip está trabajando; todavía no ha reportado "
-                    "un porcentaje."
-                )
-
             await progress(
                 porcentaje_actual,
                 "Comprimiendo con 7-Zip...",
-                f"{texto_progreso}\n"
-                f"📦 Tamaño de los archivos de origen: "
-                f"{_fmt_size(bytes_origen)}\n"
-                f"🚀 Ritmo medio aproximado: {_fmt_size(velocidad)}/s\n"
-                f"🧩 Tamaño por parte: {ZIP_PART_MB} MB\n"
-                f"📝 {ultimo_detalle}",
+                (
+                    "7-Zip está comprimiendo.\n"
+                    f"📊 Último progreso detectado: "
+                    f"{porcentaje_actual:.1f}%\n"
+                    f"📝 {ultimo_detalle}"
+                ),
             )
-
-    buffer = _limpiar_salida_proceso(buffer)
-    if buffer:
-        ultimo_detalle = buffer[:180]
-        porcentaje = _extraer_porcentaje(buffer)
-        if porcentaje is not None:
-            porcentaje_actual = porcentaje
-            porcentaje_real_detectado = True
 
     await proc.wait()
 
     if proc.returncode != 0:
         raise RuntimeError(
-            f"7-Zip falló con código "
-            f"{proc.returncode}"
+            f"7-Zip falló con código {proc.returncode}"
         )
 
     if progress:
         await progress(
             100.0,
             "Compresión completada.",
-            f"✅ 7-Zip terminó correctamente.\n"
-            f"📝 {ultimo_detalle}",
+            "✅ 7-Zip terminó correctamente.",
         )
 
     zips = sorted(
-        origen.parent.glob(
-            f"{nombre_base}.zip.*"
-        )
+        origen.parent.glob(f"{nombre_base}.zip.*")
     )
 
     if not zips:
-        single = (
-            origen.parent
-            / f"{nombre_base}.zip"
-        )
-
+        single = origen.parent / f"{nombre_base}.zip"
         if single.exists():
             return [str(single)]
 
         raise RuntimeError(
-            "7-Zip no generó ningún "
-            "archivo de salida"
+            "7-Zip no generó ningún archivo de salida"
         )
 
     archivos_finales = []
@@ -1213,15 +1230,13 @@ async def comprimir_en_partes(
     for i, zip_path in enumerate(zips):
         nuevo_nombre = (
             origen.parent
-            / f"{nombre_base}.part{i+1}.zip"
+            / f"{nombre_base}.part{i + 1}.zip"
         )
 
         if zip_path != nuevo_nombre:
             zip_path.rename(nuevo_nombre)
 
-        archivos_finales.append(
-            str(nuevo_nombre)
-        )
+        archivos_finales.append(str(nuevo_nombre))
 
     return archivos_finales
 
@@ -1286,7 +1301,7 @@ async def _intentar_con_cuentas(
             continue
 
         if not exito:
-            if "cancelada por el usuario" in salida:
+            if "cancelada por el usuario" in salida.lower():
                 return False, salida, None
 
             lineas = [
@@ -1306,15 +1321,39 @@ async def _intentar_con_cuentas(
                 f"• `{etiqueta}`: {err_corto}"
             )
 
+            salida_lower = salida.lower()
+
+            # Sin licencia o sin acceso: continuar inmediatamente
+            # con la siguiente cuenta, sin pausa.
+            acceso_no_disponible = any(
+                frase in salida_lower
+                for frase in (
+                    "no tiene licencia",
+                    "no subscription",
+                    "no licenses",
+                    "no license",
+                    "no tiene acceso disponible",
+                    "access unavailable",
+                    "access denied",
+                    "no access",
+                    "not authorized",
+                    "not available for this account",
+                    "acceso no disponible",
+                )
+            )
+
+            if acceso_no_disponible:
+                continue
+
+            # Mantener la pausa para contraseña incorrecta,
+            # Steam Guard o Rate Limit.
             if any(
-                error in salida
-                for error in [
-                    "Contraseña incorrecta",
-                    "Rate Limit",
-                    "Steam Guard",
-                    "licencia",
-                    "Error:",
-                ]
+                error in salida_lower
+                for error in (
+                    "contraseña incorrecta",
+                    "rate limit",
+                    "steam guard",
+                )
             ):
                 print(
                     "[THROTTLE] Esperando 60s "
